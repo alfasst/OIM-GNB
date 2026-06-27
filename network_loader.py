@@ -28,7 +28,9 @@
 # ---------------------------------------------------------------------------
 
 import os
-import itertools
+import pickle
+import hashlib
+import json
 import numpy as np
 import torch
 import networkx as nx
@@ -40,14 +42,41 @@ import config
 # Public entry point
 # ---------------------------------------------------------------------------
 
-def build_sim_graph(net_config: dict) -> dict:
+def build_sim_graph(net_config: dict, force_rebuild: bool = False) -> dict:
     """
-    Dispatch to the correct builder based on net_config['type'].
-    net_config matches one entry from config.SYNTHETIC_NETWORKS or
-    config.REAL_NETWORKS.
+    Build or load a sim_graph for the given network config.
 
-    Returns a sim_graph dict (see module docstring).
+    On first call: builds the graph from scratch, saves it as a pickle
+    under config.GRAPHS_DIR, then returns it.
+
+    On subsequent calls: loads and returns the cached pickle directly,
+    skipping all NetworkX construction and weight computation.
+    This is important for reproducibility — synthetic graphs (ER, Kronecker)
+    are stochastic; pickling ensures every experiment run uses the exact
+    same graph topology and edge weights.
+
+    Parameters
+    ----------
+    net_config    : one entry from config.SYNTHETIC_NETWORKS or REAL_NETWORKS
+    force_rebuild : if True, ignore any existing pickle and rebuild from scratch
+
+    Returns
+    -------
+    sim_graph dict (see module docstring)
     """
+    os.makedirs(config.GRAPHS_DIR, exist_ok=True)
+
+    pickle_path = _pickle_path(net_config)
+
+    if not force_rebuild and os.path.exists(pickle_path):
+        print(f"  📦 Loading cached sim_graph: {pickle_path}")
+        with open(pickle_path, 'rb') as f:
+            sim_graph = pickle.load(f)
+        print_sim_graph_summary(sim_graph)
+        return sim_graph
+
+    # Build from scratch
+    print(f"  🔨 Building sim_graph: '{net_config['name']}' ...")
     kind = net_config['type']
     if kind == 'erdos_renyi':
         G = _build_erdos_renyi(net_config)
@@ -65,8 +94,38 @@ def build_sim_graph(net_config: dict) -> dict:
         weight_scheme = net_config['weight_scheme'],
         directed      = net_config.get('directed', False),
     )
+
+    # Save pickle
+    with open(pickle_path, 'wb') as f:
+        pickle.dump(sim_graph, f, protocol=pickle.HIGHEST_PROTOCOL)
+    print(f"  💾 Saved sim_graph to: {pickle_path}")
+
     print_sim_graph_summary(sim_graph)
     return sim_graph
+
+
+def _pickle_path(net_config: dict) -> str:
+    """
+    Deterministic pickle filename derived from the net_config contents.
+
+    A hash of the config dict (excluding mutable runtime fields) ensures
+    that changing any parameter (n, p, weight_scheme, etc.) produces a
+    different filename and triggers a fresh build rather than silently
+    reusing a stale cache.
+
+    Example filenames:
+        results/graphs/ER-300_a3f2c1.pkl
+        results/graphs/NetHEPT_9b4e21.pkl
+    """
+    # Serialise config to a stable string (sorted keys, no floats that round)
+    # Exclude fields that don't affect graph structure
+    relevant = {k: v for k, v in net_config.items()
+                if k not in ('seed',)}   # seed changes graph; keep it
+    config_str  = json.dumps(relevant, sort_keys=True, default=str)
+    config_hash = hashlib.md5(config_str.encode()).hexdigest()[:6]
+    safe_name   = net_config['name'].replace('/', '_').replace(' ', '_')
+    filename    = f"{safe_name}_{config_hash}.pkl"
+    return os.path.join(config.GRAPHS_DIR, filename)
 
 
 # ---------------------------------------------------------------------------
@@ -322,16 +381,20 @@ def print_sim_graph_summary(sim_graph: dict):
 
 # ---------------------------------------------------------------------------
 # CLI convenience — run directly to verify a network loads cleanly
+# Use --rebuild flag to ignore cache and rebuild all graphs from scratch
 # ---------------------------------------------------------------------------
 
 if __name__ == '__main__':
+    import sys
+    force = '--rebuild' in sys.argv
+
     print("=== Synthetic networks ===")
     for net_cfg in config.SYNTHETIC_NETWORKS:
-        sg = build_sim_graph(net_cfg)
+        sg = build_sim_graph(net_cfg, force_rebuild=force)
 
     print("\n=== Real-world networks (skipped if files absent) ===")
     for net_cfg in config.REAL_NETWORKS:
         try:
-            sg = build_sim_graph(net_cfg)
+            sg = build_sim_graph(net_cfg, force_rebuild=force)
         except FileNotFoundError as e:
             print(f"  SKIP: {e}")

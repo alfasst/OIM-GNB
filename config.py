@@ -139,6 +139,7 @@ CUCB_ALPHA = 1.0
 # ---------------------------------------------------------------------------
 # Experiment Output
 # ---------------------------------------------------------------------------
+GRAPHS_DIR = "results/graphs"   # pickled sim_graph dicts — built once, reused
 CSV_DIR    = "results/csv"
 MODELS_DIR = "results/models"
 PLOTS_DIR  = "results/plots"
