@@ -77,11 +77,17 @@ SYNTHETIC_NETWORKS = [
 REAL_NETWORKS = [
     {
         "name":         "Facebook-4k",
-        "type":         "edgelist",
-        "path":         "data/facebook_combined.txt",
+        "type":         "url",
+        "url":          "http://snap.stanford.edu/data/facebook_combined.txt.gz",
+        "sep":          " ",
         "directed":     False,
         "weight_scheme": IC_WEIGHT_SCHEME_REAL,
     },
+    # NetHEPT / NetPHY have no single public SNAP URL — they originate from
+    # the IM literature (CA-HepPh / CA-AstroPh on SNAP are close substitutes).
+    # Until a URL source is confirmed, keep these as local-file entries.
+    # Upload as a Kaggle Dataset and update 'path' if needed, or replace
+    # with a 'url' entry once a direct download link is confirmed.
     {
         "name":         "NetHEPT",
         "type":         "edgelist",
@@ -139,7 +145,8 @@ CUCB_ALPHA = 1.0
 # ---------------------------------------------------------------------------
 # Experiment Output
 # ---------------------------------------------------------------------------
-GRAPHS_DIR = "results/graphs"   # pickled sim_graph dicts — built once, reused
+GRAPHS_DIR       = "results/graphs"   # pickled sim_graph dicts — built once, reused
+INPUT_GRAPHS_DIR = ""                  # set to "/kaggle/input/<dataset>/graphs" on 2nd+ runs
 CSV_DIR    = "results/csv"
 MODELS_DIR = "results/models"
 PLOTS_DIR  = "results/plots"

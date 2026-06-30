@@ -1,53 +1,50 @@
 # main.py
 # ---------------------------------------------------------------------------
 # Experiment orchestration for GNB vs baselines on OIM.
+# Designed to run cell-by-cell in a Kaggle notebook.
 #
-# Execution modes (set via CLI flags):
+# Typical notebook usage:
+# -----------------------
+#   # Cell 1 — setup
+#   from main import setup, ExperimentConfig
+#   cfg = ExperimentConfig()           # full run
+#   cfg = ExperimentConfig.dev()       # quick dev run
+#   setup(cfg)
 #
-#   python main.py                   # full experiment: all networks, all strategies
-#   python main.py --dev             # quick dev run: ER-300 only, T=20, 3 runs
-#   python main.py --network ER-300  # single network, all strategies
-#   python main.py --ablation-k      # budget sensitivity sweep (Phase 5.3)
-#   python main.py --rebuild-graphs  # force re-build all network pickles
+#   # Cell 2 — build/load networks
+#   from main import load_networks
+#   graphs = load_networks(cfg)
+#
+#   # Cell 3 — run experiments
+#   from main import run_all
+#   results = run_all(cfg, graphs)
+#
+#   # Cell 4 — ablation (optional)
+#   from main import run_ablation_k
+#   run_ablation_k(cfg, graphs['ER-300'])
+#
+# All outputs are written to /kaggle/working/ by default.
+# Change ExperimentConfig.base_dir for local runs.
 #
 # Workflow per network
 # --------------------
-#   1. Load (or build+cache) sim_graph
-#   2. Compute greedy oracle spread  (once, cached to disk)
-#   3. For each strategy:
-#        a. GNB:      N_TRAINING_RUNS independent episodes → average weights
-#                     → N_TESTING_RUNS evaluation episodes
-#        b. Baselines: N_TESTING_RUNS evaluation episodes (no pre-training)
-#   4. Aggregate per-round metrics across runs → mean ± std
+#   1. Load (or build+cache) sim_graph          — network_loader.py
+#   2. Compute greedy oracle spread (once)      — diffusion.py, cached as JSON
+#   3. GNB: N_TRAINING_RUNS episodes            → average weights → master agent
+#      Baselines: no pre-training
+#   4. N_TESTING_RUNS evaluation episodes each
 #   5. Export per-round CSV + summary CSV
-#
-# Why GNB needs training runs but baselines do not
-# -------------------------------------------------
-# GNB's GNN weights need to be pre-trained via model averaging before the
-# "real" evaluation episodes begin. This mirrors the epidemic GNTS workflow.
-# Baselines (UCB variants, degree heuristics) have no learnable weights —
-# each evaluation episode IS their complete learning trajectory.
-# Their N_TESTING_RUNS are independent seeds, used purely for variance
-# estimation on the regret/spread curves.
-#
-# Output files
-# ------------
-#   results/csv/{network_name}_per_round.csv   — full per-round curves (all strategies)
-#   results/csv/{network_name}_summary.csv     — episode-level aggregates
-#   results/csv/ablation_k.csv                 — budget sensitivity (if --ablation-k)
-#   results/models/{network_name}_gnb_master.pt — saved GNB master weights
 # ---------------------------------------------------------------------------
 
 import os
-import sys
 import csv
 import json
 import time
 import copy
-import argparse
-import pickle
+import dataclasses
 import numpy as np
 import torch
+from typing import Optional, List, Dict
 
 import config
 from network_loader import build_sim_graph
@@ -57,110 +54,301 @@ from simulation import run_simulation
 
 
 # ---------------------------------------------------------------------------
-# CLI
+# ExperimentConfig — replaces CLI args for notebook use
 # ---------------------------------------------------------------------------
 
-def parse_args():
-    p = argparse.ArgumentParser(description='GNB OIM Experiments')
-    p.add_argument('--dev',            action='store_true',
-                   help='Quick dev run: ER-300 only, T=20, 3 runs')
-    p.add_argument('--network',        type=str, default=None,
-                   help='Run on a single named network (e.g. ER-300, NetHEPT)')
-    p.add_argument('--ablation-k',     action='store_true',
-                   help='Budget sensitivity sweep over K_ABLATION values')
-    p.add_argument('--rebuild-graphs', action='store_true',
-                   help='Force re-build all network pickles, ignoring cache')
-    p.add_argument('--eval-every',     type=int, default=1,
-                   help='MC spread evaluation interval (default=1 for paper, 5 for dev)')
-    p.add_argument('--strategies',     type=str, nargs='+', default=None,
-                   help='Subset of strategies to run (default: all in config.STRATEGIES)')
-    return p.parse_args()
+@dataclasses.dataclass
+class ExperimentConfig:
+    """
+    All experiment settings in one place.
+    Edit fields directly in the notebook before calling setup().
+
+    Example
+    -------
+        cfg = ExperimentConfig()
+        cfg.networks        = ['ER-300', 'NetHEPT']
+        cfg.strategies      = ['GNB', 'CUCB', 'MaxDegree']
+        cfg.n_training_runs = 10      # fewer runs for faster iteration
+        cfg.eval_every      = 5       # MC every 5 rounds during dev
+    """
+
+    # --- Directories (Kaggle working dir by default) ---
+    base_dir:         str  = '/kaggle/working'
+
+    # --- Run scale ---
+    n_training_rounds: int = config.N_TRAINING_ROUNDS   # 200
+    n_training_runs:   int = config.N_TRAINING_RUNS     # 50
+    n_testing_runs:    int = config.N_TESTING_RUNS      # 10
+    eval_every:        int = 1    # 1=paper quality, 5=dev speed
+
+    # --- Experiment scope ---
+    # None means "all available". Set to a list of names to restrict.
+    # e.g. networks = ['ER-300', 'NetHEPT']
+    networks:    Optional[List[str]] = None
+    strategies:  Optional[List[str]] = None
+
+    # --- Budget ---
+    k: int = config.K_PRIMARY   # 10
+
+    # --- Misc ---
+    rebuild_graphs:   bool = False  # force re-build network pickles
+    verbose:          bool = False  # per-round print in simulation
+    # Kaggle: path to graphs/ folder from a prior session's output dataset.
+    # Example: '/kaggle/input/gnb-graphs/graphs'
+    # Leave empty on the first run.
+    input_graphs_dir: str  = '/kaggle/input/datasets/alfasst/gnbgrafs'
+
+    # ---- Derived paths (set by setup()) ----
+    graphs_dir: str = dataclasses.field(init=False, default='')
+    csv_dir:    str = dataclasses.field(init=False, default='')
+    models_dir: str = dataclasses.field(init=False, default='')
+    plots_dir:  str = dataclasses.field(init=False, default='')
+
+    def __post_init__(self):
+        self._set_dirs()
+
+    def _set_dirs(self):
+        self.graphs_dir = os.path.join(self.base_dir, 'graphs')
+        self.csv_dir    = os.path.join(self.base_dir, 'csv')
+        self.models_dir = os.path.join(self.base_dir, 'models')
+        self.plots_dir  = os.path.join(self.base_dir, 'plots')
+
+    @classmethod
+    def dev(cls) -> 'ExperimentConfig':
+        """
+        Quick dev configuration: ER-300 only, short runs, fast eval.
+        Use this for initial testing in the notebook.
+        """
+        return cls(
+            n_training_rounds = 20,
+            n_training_runs   = 3,
+            n_testing_runs    = 2,
+            eval_every        = 5,
+            networks          = ['ER-300'],
+            strategies        = ['GNB', 'CUCB', 'MaxDegree', 'Random'],
+        )
+
+    @classmethod
+    def single(cls, network: str, strategies: List[str] = None) -> 'ExperimentConfig':
+        """Run one specific network with default full settings."""
+        return cls(
+            networks   = [network],
+            strategies = strategies,
+        )
 
 
 # ---------------------------------------------------------------------------
-# Main entry point
+# setup() — call once at start of notebook
 # ---------------------------------------------------------------------------
 
-def main():
-    args = parse_args()
-    os.makedirs(config.CSV_DIR,    exist_ok=True)
-    os.makedirs(config.MODELS_DIR, exist_ok=True)
-    os.makedirs(config.GRAPHS_DIR, exist_ok=True)
+def setup(cfg: ExperimentConfig):
+    """
+    Create all output directories and print experiment summary.
+    Call this in the first notebook cell after imports.
+    """
+    for d in [cfg.graphs_dir, cfg.csv_dir, cfg.models_dir, cfg.plots_dir]:
+        os.makedirs(d, exist_ok=True)
 
-    # ---- Dev mode overrides --------------------------------------------
-    if args.dev:
-        print("🛠  DEV MODE: short run on ER-300 only")
-        n_training_rounds = 20
-        n_training_runs   = 3
-        n_testing_runs    = 2
-        eval_every        = 5
-        networks          = [config.SYNTHETIC_NETWORKS[0]]   # ER-300
-        strategies        = args.strategies or config.STRATEGIES
-    else:
-        n_training_rounds = config.N_TRAINING_ROUNDS
-        n_training_runs   = config.N_TRAINING_RUNS
-        n_testing_runs    = config.N_TESTING_RUNS
-        eval_every        = args.eval_every
-        networks          = _select_networks(args.network)
-        strategies        = args.strategies or config.STRATEGIES
+    # Patch config paths to point to cfg dirs
+    # (network_loader and diffusion read from config, so we redirect them)
+    config.GRAPHS_DIR = cfg.graphs_dir
+    config.CSV_DIR    = cfg.csv_dir
+    config.MODELS_DIR = cfg.models_dir
+    config.PLOTS_DIR  = cfg.plots_dir
 
-    print(f"\n{'='*60}")
-    print(f"  GNB OIM Experiments")
-    print(f"  Networks   : {[n['name'] for n in networks]}")
-    print(f"  Strategies : {strategies}")
-    print(f"  T={n_training_rounds}  train_runs={n_training_runs}  "
-          f"test_runs={n_testing_runs}  eval_every={eval_every}")
+    strats = cfg.strategies or config.STRATEGIES
+    nets   = cfg.networks   or ['(all available)']
+
+    print(f"{'='*60}")
+    print(f"  GNB OIM — Kaggle Notebook")
+    print(f"  base_dir      : {cfg.base_dir}")
+    print(f"  Networks      : {nets}")
+    print(f"  Strategies    : {strats}")
+    print(f"  T             : {cfg.n_training_rounds}")
+    print(f"  train_runs    : {cfg.n_training_runs}")
+    print(f"  test_runs     : {cfg.n_testing_runs}")
+    print(f"  k (budget)    : {cfg.k}")
+    print(f"  eval_every    : {cfg.eval_every}")
+    print(f"{'='*60}")
+    print(f"  graphs  → {cfg.graphs_dir}")
+    print(f"  csv     → {cfg.csv_dir}")
+    print(f"  models  → {cfg.models_dir}")
+    print(f"  plots   → {cfg.plots_dir}")
     print(f"{'='*60}\n")
 
-    # ---- Network loop --------------------------------------------------
-    for net_cfg in networks:
+
+# ---------------------------------------------------------------------------
+# load_networks() — Cell 2
+# ---------------------------------------------------------------------------
+
+def load_networks(cfg: ExperimentConfig) -> Dict[str, dict]:
+    """
+    Load (or build+cache) all sim_graphs specified in cfg.networks.
+    Returns a dict: { network_name -> sim_graph }
+
+    Graphs are pickled on first build and reloaded on subsequent calls.
+    Set cfg.rebuild_graphs=True to force a fresh build.
+
+    Example
+    -------
+        graphs = load_networks(cfg)
+        sg = graphs['ER-300']
+    """
+    _ensure_dirs(cfg)   # safe to call even if setup() was already called
+    all_net_cfgs = _select_network_configs(cfg)
+    graphs = {}
+
+    for net_cfg in all_net_cfgs:
+        print(f"\nLoading network: {net_cfg['name']}")
+        sg = build_sim_graph(net_cfg, force_rebuild=cfg.rebuild_graphs)
+        graphs[net_cfg['name']] = sg
+
+    print(f"\n✅ {len(graphs)} network(s) ready: {list(graphs.keys())}")
+    return graphs
+
+
+# ---------------------------------------------------------------------------
+# run_all() — Cell 3
+# ---------------------------------------------------------------------------
+
+def run_all(cfg: ExperimentConfig,
+            graphs: Dict[str, dict]) -> Dict[str, dict]:
+    """
+    Run all strategies on all loaded networks.
+    Returns results dict: { network_name -> { 'per_round': [...], 'summaries': [...] } }
+
+    CSVs are written after each network completes so partial results
+    are not lost if the notebook times out on large networks.
+
+    Example
+    -------
+        results = run_all(cfg, graphs)
+        # Access summary rows for ER-300:
+        results['ER-300']['summaries']
+    """
+    _ensure_dirs(cfg)
+    strategies = cfg.strategies or config.STRATEGIES
+    all_results = {}
+
+    for network_name, sim_graph in graphs.items():
         print(f"\n{'#'*60}")
-        print(f"  Network: {net_cfg['name']}")
+        print(f"  Network: {network_name}")
         print(f"{'#'*60}")
 
-        # 1. Load or build sim_graph
-        sim_graph = build_sim_graph(net_cfg, force_rebuild=args.rebuild_graphs)
-        k         = config.K_PRIMARY
+        oracle = _get_oracle_spread(sim_graph, cfg.k, network_name, cfg)
 
-        # 2. Oracle spread (cached to disk)
-        optimal_spread = _get_oracle_spread(sim_graph, k, net_cfg['name'])
+        per_round_rows, summary_rows = _run_strategies(
+            cfg           = cfg,
+            sim_graph     = sim_graph,
+            network_name  = network_name,
+            k             = cfg.k,
+            optimal_spread= oracle,
+            strategies    = strategies,
+        )
 
-        # 3. Run all strategies
-        if args.ablation_k:
-            _run_ablation_k(
-                sim_graph, net_cfg['name'], optimal_spread,
-                n_training_rounds, n_training_runs, n_testing_runs,
-                eval_every, strategies,
-            )
-        else:
-            _run_strategies(
-                sim_graph, net_cfg['name'], k, optimal_spread,
-                n_training_rounds, n_training_runs, n_testing_runs,
-                eval_every, strategies,
-            )
+        # Tag rows with network name
+        for row in per_round_rows + summary_rows:
+            row['network'] = network_name
+
+        # Write CSVs immediately after each network
+        _export_csv(
+            rows     = per_round_rows,
+            filepath = os.path.join(cfg.csv_dir, f"{network_name}_per_round.csv"),
+        )
+        _export_csv(
+            rows     = summary_rows,
+            filepath = os.path.join(cfg.csv_dir, f"{network_name}_summary.csv"),
+        )
+        print(f"\n  📄 CSVs saved → {cfg.csv_dir}/")
+
+        all_results[network_name] = {
+            'per_round' : per_round_rows,
+            'summaries' : summary_rows,
+            'oracle'    : oracle,
+        }
 
     print("\n✅ All experiments complete.")
+    return all_results
 
 
 # ---------------------------------------------------------------------------
-# Core experiment runner for one network + one k value
+# run_ablation_k() — optional Cell 4
 # ---------------------------------------------------------------------------
 
-def _run_strategies(sim_graph:         dict,
-                    network_name:      str,
-                    k:                 int,
-                    optimal_spread:    float,
-                    n_training_rounds: int,
-                    n_training_runs:   int,
-                    n_testing_runs:    int,
-                    eval_every:        int,
-                    strategies:        list):
+def run_ablation_k(cfg:        ExperimentConfig,
+                   sim_graph:  dict,
+                   network_name: str = None) -> List[dict]:
     """
-    Run all strategies on one network at budget k.
-    Exports per-round CSV and summary CSV.
+    Phase 5.3: budget sensitivity sweep over config.K_ABLATION.
+    Runs all strategies at each k value and exports ablation CSV.
+
+    Example
+    -------
+        run_ablation_k(cfg, graphs['NetHEPT'], 'NetHEPT')
     """
-    all_per_round = []    # flat list of dicts — one per (strategy, run, round)
-    all_summaries = []    # flat list of dicts — one per (strategy, run)
+    network_name = network_name or sim_graph.get('name', 'unknown')
+    strategies   = cfg.strategies or config.STRATEGIES
+    _ensure_dirs(cfg)
+
+    print(f"\n📊 Budget ablation: k ∈ {config.K_ABLATION}  network={network_name}")
+    ablation_rows = []
+
+    for k in config.K_ABLATION:
+        print(f"\n  k={k}")
+        oracle = _get_oracle_spread(sim_graph, k, network_name, cfg,
+                                    k_tag=f"k{k}")
+
+        for strategy in strategies:
+            print(f"    strategy={strategy}")
+            if strategy == 'GNB':
+                _, summary_rows = _run_gnb(
+                    cfg, sim_graph, network_name, k, oracle,
+                )
+            else:
+                _, summary_rows = _run_baseline(
+                    cfg, strategy, sim_graph, network_name, k, oracle,
+                )
+
+            mean_spread = np.mean([r['mean_spread']     for r in summary_rows])
+            std_spread  = np.std( [r['mean_spread']     for r in summary_rows])
+            mean_regret = np.mean(
+                [r['time_avg_regret'] for r in summary_rows
+                 if r.get('time_avg_regret') is not None] or [0]
+            )
+            conv_vals   = [r['convergence_round'] for r in summary_rows
+                           if r.get('convergence_round') is not None]
+            mean_conv   = float(np.mean(conv_vals)) if conv_vals else None
+
+            ablation_rows.append({
+                'network':         network_name,
+                'strategy':        strategy,
+                'k':               k,
+                'mean_spread':     mean_spread,
+                'std_spread':      std_spread,
+                'time_avg_regret': mean_regret,
+                'mean_conv_round': mean_conv,
+            })
+
+    _export_csv(
+        rows     = ablation_rows,
+        filepath = os.path.join(cfg.csv_dir, f"{network_name}_ablation_k.csv"),
+    )
+    print(f"\n  📄 Ablation CSV saved → {cfg.csv_dir}/")
+    return ablation_rows
+
+
+# ---------------------------------------------------------------------------
+# Core: run all strategies for one (network, k)
+# ---------------------------------------------------------------------------
+
+def _run_strategies(cfg:            ExperimentConfig,
+                    sim_graph:      dict,
+                    network_name:   str,
+                    k:              int,
+                    optimal_spread: float,
+                    strategies:     list):
+    all_per_round = []
+    all_summaries = []
 
     for strategy in strategies:
         print(f"\n  ── Strategy: {strategy} ──")
@@ -168,20 +356,16 @@ def _run_strategies(sim_graph:         dict,
 
         if strategy == 'GNB':
             per_round_rows, summary_rows = _run_gnb(
-                sim_graph, network_name, k, optimal_spread,
-                n_training_rounds, n_training_runs, n_testing_runs,
-                eval_every,
+                cfg, sim_graph, network_name, k, optimal_spread,
             )
         else:
             per_round_rows, summary_rows = _run_baseline(
-                strategy, sim_graph, network_name, k, optimal_spread,
-                n_training_rounds, n_testing_runs, eval_every,
+                cfg, strategy, sim_graph, network_name, k, optimal_spread,
             )
 
         elapsed = time.time() - t0
         print(f"     done in {elapsed:.1f}s")
 
-        # Attach network metadata
         for row in per_round_rows + summary_rows:
             row['network'] = network_name
             row['k']       = k
@@ -189,132 +373,107 @@ def _run_strategies(sim_graph:         dict,
         all_per_round.extend(per_round_rows)
         all_summaries.extend(summary_rows)
 
-        # Print quick summary
         _print_strategy_summary(summary_rows)
 
-    # Export CSVs
-    _export_csv(
-        rows     = all_per_round,
-        filepath = os.path.join(config.CSV_DIR, f"{network_name}_per_round.csv"),
-    )
-    _export_csv(
-        rows     = all_summaries,
-        filepath = os.path.join(config.CSV_DIR, f"{network_name}_summary.csv"),
-    )
-    print(f"\n  📄 CSVs written to {config.CSV_DIR}/")
+    return all_per_round, all_summaries
 
 
 # ---------------------------------------------------------------------------
-# GNB: training runs → model averaging → testing runs
+# GNB: training runs → average → testing runs
 # ---------------------------------------------------------------------------
 
-def _run_gnb(sim_graph:         dict,
-             network_name:      str,
-             k:                 int,
-             optimal_spread:    float,
-             n_training_rounds: int,
-             n_training_runs:   int,
-             n_testing_runs:    int,
-             eval_every:        int):
+def _run_gnb(cfg:            ExperimentConfig,
+             sim_graph:      dict,
+             network_name:   str,
+             k:              int,
+             optimal_spread: float):
     """
-    GNB workflow:
-      Phase A — Training: N_TRAINING_RUNS independent online episodes.
-                Each produces a trained NodeGNB agent.
-      Phase B — Averaging: Neural weights averaged into a master agent.
-                hist_alpha/hist_beta reset to uniform (episode-specific stats
-                should not bleed into test episodes).
-      Phase C — Testing: N_TESTING_RUNS episodes starting from master weights.
-                These are the reported results.
-
-    Only Phase C results appear in the output CSVs.
-    Phase A is purely for learning the GNN inductive bias.
+    Phase A: N_TRAINING_RUNS independent episodes → collect trained agents.
+    Phase B: Average neural weights → master agent → save to disk.
+    Phase C: N_TESTING_RUNS episodes from master → reported results.
     """
-    print(f"     Phase A: {n_training_runs} training runs (T={n_training_rounds})...")
+    # Phase A
+    print(f"     Phase A: {cfg.n_training_runs} training runs "
+          f"(T={cfg.n_training_rounds})...")
     trained_agents = []
 
-    for run_idx in range(n_training_runs):
+    for run_idx in range(cfg.n_training_runs):
         result = run_simulation(
             strategy_name  = 'GNB',
             sim_graph      = sim_graph,
             k              = k,
-            total_rounds   = n_training_rounds,
-            optimal_spread = None,        # no regret tracking during training
-            eval_every     = 10,          # fast during training — spread not reported
+            total_rounds   = cfg.n_training_rounds,
+            optimal_spread = None,
+            eval_every     = 10,       # fast during training
             verbose        = False,
         )
         trained_agents.append(result['agent'])
-        if (run_idx + 1) % 10 == 0:
-            print(f"       training run {run_idx + 1}/{n_training_runs}")
+        if (run_idx + 1) % max(cfg.n_training_runs // 5, 1) == 0:
+            print(f"       training run {run_idx + 1}/{cfg.n_training_runs}")
 
-    print(f"     Phase B: averaging {n_training_runs} agents...")
+    # Phase B
+    print(f"     Phase B: averaging {cfg.n_training_runs} agents...")
     master_gnb = NodeGNB(sim_graph=sim_graph, k=k)
     master_gnb = average_gnb_agents(trained_agents, master_gnb)
 
-    # Save master weights
     model_path = os.path.join(
-        config.MODELS_DIR, f"{network_name}_k{k}_gnb_master.pt"
+        cfg.models_dir, f"{network_name}_k{k}_gnb_master.pt"
     )
     torch.save(master_gnb.state_dict_payload(), model_path)
-    print(f"     💾 Master GNB saved: {model_path}")
+    print(f"     💾 Master saved → {model_path}")
 
-    print(f"     Phase C: {n_testing_runs} testing runs (T={n_training_rounds})...")
+    # Phase C
+    print(f"     Phase C: {cfg.n_testing_runs} testing runs...")
     per_round_rows = []
     summary_rows   = []
 
-    for run_idx in range(n_testing_runs):
+    for run_idx in range(cfg.n_testing_runs):
         result = run_simulation(
             strategy_name  = 'GNB',
             sim_graph      = sim_graph,
             k              = k,
-            total_rounds   = n_training_rounds,
+            total_rounds   = cfg.n_training_rounds,
             pretrained_gnb = master_gnb,
             optimal_spread = optimal_spread,
-            eval_every     = eval_every,
-            verbose        = False,
+            eval_every     = cfg.eval_every,
+            verbose        = cfg.verbose,
         )
 
-        # Tag each round row with run index
         for r in result['per_round']:
             r['run']      = run_idx
             r['strategy'] = 'GNB'
             per_round_rows.append(_flatten_round(r))
 
         s = result['summary']
-        s['run'] = run_idx
+        s['run']      = run_idx
+        s['strategy'] = 'GNB'
         summary_rows.append(s)
 
     return per_round_rows, summary_rows
 
 
 # ---------------------------------------------------------------------------
-# Baselines: N_TESTING_RUNS independent episodes (no pre-training)
+# Baselines: N_TESTING_RUNS independent episodes
 # ---------------------------------------------------------------------------
 
-def _run_baseline(strategy:          str,
-                  sim_graph:         dict,
-                  network_name:      str,
-                  k:                 int,
-                  optimal_spread:    float,
-                  n_training_rounds: int,
-                  n_testing_runs:    int,
-                  eval_every:        int):
-    """
-    Baselines have no pre-training phase. Each of the N_TESTING_RUNS episodes
-    is an independent complete online learning trajectory from scratch.
-    Multiple runs exist purely for variance estimation on reported metrics.
-    """
+def _run_baseline(cfg:            ExperimentConfig,
+                  strategy:       str,
+                  sim_graph:      dict,
+                  network_name:   str,
+                  k:              int,
+                  optimal_spread: float):
     per_round_rows = []
     summary_rows   = []
 
-    for run_idx in range(n_testing_runs):
+    for run_idx in range(cfg.n_testing_runs):
         result = run_simulation(
             strategy_name  = strategy,
             sim_graph      = sim_graph,
             k              = k,
-            total_rounds   = n_training_rounds,
+            total_rounds   = cfg.n_training_rounds,
             optimal_spread = optimal_spread,
-            eval_every     = eval_every,
-            verbose        = False,
+            eval_every     = cfg.eval_every,
+            verbose        = cfg.verbose,
         )
 
         for r in result['per_round']:
@@ -323,109 +482,40 @@ def _run_baseline(strategy:          str,
             per_round_rows.append(_flatten_round(r))
 
         s = result['summary']
-        s['run'] = run_idx
+        s['run']      = run_idx
+        s['strategy'] = strategy
         summary_rows.append(s)
 
     return per_round_rows, summary_rows
 
 
 # ---------------------------------------------------------------------------
-# Ablation: budget sensitivity sweep
-# ---------------------------------------------------------------------------
-
-def _run_ablation_k(sim_graph:         dict,
-                    network_name:      str,
-                    optimal_spread:    float,
-                    n_training_rounds: int,
-                    n_training_runs:   int,
-                    n_testing_runs:    int,
-                    eval_every:        int,
-                    strategies:        list):
-    """
-    Phase 5.3 of the plan: sweep k over K_ABLATION values.
-    Reports mean_spread and time_avg_regret for each (strategy, k) pair.
-    """
-    print(f"\n  📊 Budget ablation sweep: k ∈ {config.K_ABLATION}")
-    ablation_rows = []
-
-    for k in config.K_ABLATION:
-        print(f"\n  k={k}")
-        # Recompute oracle for this k (cached separately per k)
-        oracle = _get_oracle_spread(sim_graph, k, network_name, k_tag=f"k{k}")
-
-        for strategy in strategies:
-            print(f"    strategy={strategy}")
-            if strategy == 'GNB':
-                _, summary_rows = _run_gnb(
-                    sim_graph, network_name, k, oracle,
-                    n_training_rounds, n_training_runs, n_testing_runs, eval_every,
-                )
-            else:
-                _, summary_rows = _run_baseline(
-                    strategy, sim_graph, network_name, k, oracle,
-                    n_training_rounds, n_testing_runs, eval_every,
-                )
-
-            # Aggregate across runs: mean ± std
-            mean_spread = np.mean([r['mean_spread']     for r in summary_rows])
-            std_spread  = np.std( [r['mean_spread']     for r in summary_rows])
-            mean_regret = np.mean([r['time_avg_regret'] for r in summary_rows
-                                   if r['time_avg_regret'] is not None] or [0])
-            mean_conv   = np.mean([r['convergence_round'] for r in summary_rows
-                                   if r['convergence_round'] is not None] or [np.nan])
-
-            ablation_rows.append({
-                'network':          network_name,
-                'strategy':         strategy,
-                'k':                k,
-                'mean_spread':      mean_spread,
-                'std_spread':       std_spread,
-                'time_avg_regret':  mean_regret,
-                'mean_conv_round':  mean_conv,
-            })
-
-    _export_csv(
-        rows     = ablation_rows,
-        filepath = os.path.join(config.CSV_DIR, f"{network_name}_ablation_k.csv"),
-    )
-    print(f"  📄 Ablation CSV written.")
-
-
-# ---------------------------------------------------------------------------
-# Oracle spread: compute once, cache to disk
+# Oracle spread: compute once, cache as JSON
 # ---------------------------------------------------------------------------
 
 def _get_oracle_spread(sim_graph:    dict,
                        k:            int,
                        network_name: str,
+                       cfg:          ExperimentConfig,
                        k_tag:        str = None) -> float:
-    """
-    Compute the greedy oracle spread for (network, k).
-    Result is cached as a JSON file so it is only computed once.
-
-    The oracle is the (1-1/e) greedy approximation — the standard upper
-    bound used for regret computation in OIM papers.
-    """
     k_tag      = k_tag or f"k{k}"
     cache_path = os.path.join(
-        config.GRAPHS_DIR, f"{network_name}_{k_tag}_oracle.json"
+        cfg.graphs_dir, f"{network_name}_{k_tag}_oracle.json"
     )
 
     if os.path.exists(cache_path):
         with open(cache_path) as f:
             data = json.load(f)
-        print(f"  📦 Loaded cached oracle: {data['oracle_spread']:.2f} "
-              f"(from {cache_path})")
+        print(f"  📦 Oracle loaded from cache: {data['oracle_spread']:.2f}")
         return data['oracle_spread']
 
-    print(f"  🔨 Computing greedy oracle spread (k={k}, "
+    print(f"  🔨 Computing greedy oracle (k={k}, "
           f"n_samples={config.IC_MC_SAMPLES})...")
-    t0 = time.time()
+    t0     = time.time()
     oracle = compute_optimal_spread_greedy(
         sim_graph, k=k, n_samples=config.IC_MC_SAMPLES
     )
-    elapsed = time.time() - t0
-    print(f"  ✅ Oracle spread: {oracle:.2f}  ({elapsed:.1f}s)")
+    print(f"  ✅ Oracle spread: {oracle:.2f}  ({time.time()-t0:.1f}s)")
 
     with open(cache_path, 'w') as f:
         json.dump({'oracle_spread': oracle, 'k': k,
@@ -435,15 +525,55 @@ def _get_oracle_spread(sim_graph:    dict,
 
 
 # ---------------------------------------------------------------------------
-# Aggregation helpers
+# Helpers
 # ---------------------------------------------------------------------------
 
+def _ensure_dirs(cfg: ExperimentConfig):
+    """
+    Create all output directories. Safe to call multiple times (exist_ok=True).
+    Also patches config module paths so network_loader and diffusion
+    write to the correct locations even if setup() was skipped.
+    """
+    for d in [cfg.graphs_dir, cfg.csv_dir, cfg.models_dir, cfg.plots_dir]:
+        os.makedirs(d, exist_ok=True)
+    config.GRAPHS_DIR       = cfg.graphs_dir
+    config.INPUT_GRAPHS_DIR = cfg.input_graphs_dir
+    config.CSV_DIR          = cfg.csv_dir
+    config.MODELS_DIR       = cfg.models_dir
+    config.PLOTS_DIR        = cfg.plots_dir
+
+
+def _select_network_configs(cfg: ExperimentConfig) -> list:
+    """
+    Return net_config dicts matching cfg.networks filter.
+    Silently skips real-world networks whose edge-list files don't exist.
+    """
+    all_cfgs = config.SYNTHETIC_NETWORKS + config.REAL_NETWORKS
+
+    if cfg.networks:
+        selected = []
+        for name in cfg.networks:
+            match = next((n for n in all_cfgs if n['name'] == name), None)
+            if match is None:
+                available = [n['name'] for n in all_cfgs]
+                raise ValueError(
+                    f"Network '{name}' not found. Available: {available}"
+                )
+            selected.append(match)
+        return selected
+
+    # No filter — return all that exist on disk
+    available = []
+    for net in all_cfgs:
+        if net['type'] == 'edgelist' and not os.path.exists(net.get('path', '')):
+            print(f"  ⚠️  Skipping '{net['name']}' — file not found: {net['path']}")
+            continue
+        available.append(net)
+    return available
+
+
 def _flatten_round(r: dict) -> dict:
-    """
-    Convert a per-round dict to a flat CSV-safe row.
-    Sets are converted to sorted lists then to strings.
-    seed_set and activated are stored as pipe-separated node IDs.
-    """
+    """Convert a per-round dict to a flat CSV-safe row."""
     return {
         'run':               r.get('run',      ''),
         'strategy':          r.get('strategy', ''),
@@ -460,80 +590,31 @@ def _flatten_round(r: dict) -> dict:
 
 
 def _print_strategy_summary(summary_rows: list):
-    """Print mean ± std of key metrics across runs for a strategy."""
     if not summary_rows:
         return
     strat = summary_rows[0].get('strategy', '?')
     ms    = np.mean([r['mean_spread']   for r in summary_rows])
     ls    = np.mean([r['late_spread']   for r in summary_rows])
     lg    = np.mean([r['learning_gain'] for r in summary_rows])
+
     cr_vals = [r['convergence_round'] for r in summary_rows
-               if r['convergence_round'] is not None]
+               if r.get('convergence_round') is not None]
     cr = f"{np.mean(cr_vals):.1f}" if cr_vals else "never"
 
-    regret_vals = [r['time_avg_regret'] for r in summary_rows
-                   if r.get('time_avg_regret') is not None]
-    regret_str = f"  regret={np.mean(regret_vals):.2f}" if regret_vals else ""
+    reg_vals = [r['time_avg_regret'] for r in summary_rows
+                if r.get('time_avg_regret') is not None]
+    reg_str = f"  regret={np.mean(reg_vals):.2f}" if reg_vals else ""
 
     print(f"     [{strat:12s}]  mean_spread={ms:.1f}  "
           f"late_spread={ls:.1f}  gain={lg:.1f}  "
-          f"conv_t={cr}{regret_str}")
+          f"conv_t={cr}{reg_str}")
 
-
-# ---------------------------------------------------------------------------
-# CSV export
-# ---------------------------------------------------------------------------
 
 def _export_csv(rows: list, filepath: str):
-    """Write a list of flat dicts to a CSV file."""
     if not rows:
         return
     os.makedirs(os.path.dirname(filepath), exist_ok=True)
-    fieldnames = list(rows[0].keys())
     with open(filepath, 'w', newline='') as f:
-        writer = csv.DictWriter(f, fieldnames=fieldnames)
+        writer = csv.DictWriter(f, fieldnames=list(rows[0].keys()))
         writer.writeheader()
         writer.writerows(rows)
-
-
-# ---------------------------------------------------------------------------
-# Network selection helper
-# ---------------------------------------------------------------------------
-
-def _select_networks(name_filter: str) -> list:
-    """
-    Return the list of network configs to run.
-    If name_filter is given, return only the matching network.
-    Otherwise return all synthetic + available real-world networks.
-    """
-    all_nets = config.SYNTHETIC_NETWORKS + config.REAL_NETWORKS
-
-    if name_filter:
-        matched = [n for n in all_nets if n['name'] == name_filter]
-        if not matched:
-            available = [n['name'] for n in all_nets]
-            raise ValueError(
-                f"Network '{name_filter}' not found. "
-                f"Available: {available}"
-            )
-        return matched
-
-    # Filter out real-world networks whose edge-list files don't exist
-    available = []
-    for net in all_nets:
-        if net['type'] == 'edgelist':
-            if not os.path.exists(net.get('path', '')):
-                print(f"  ⚠️  Skipping '{net['name']}' — "
-                      f"file not found: {net['path']}")
-                continue
-        available.append(net)
-
-    return available
-
-
-# ---------------------------------------------------------------------------
-# Entry point
-# ---------------------------------------------------------------------------
-
-if __name__ == '__main__':
-    main()
